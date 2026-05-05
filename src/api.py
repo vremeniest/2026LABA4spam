@@ -1,47 +1,23 @@
 import pickle
 import os
-import requests
+import json
 import psycopg2
+from datetime import datetime
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from pathlib import Path
-
-# ========== ФУНКЦИИ ДЛЯ РАБОТЫ С VAULT ==========
-def get_db_password_from_vault():
-    """Получает пароль PostgreSQL из Hashicorp Vault"""
-    vault_addr = os.getenv('VAULT_ADDR', 'http://vault:8200')
-    vault_token = os.getenv('VAULT_TOKEN', 'root')
-    
-    url = f"{vault_addr}/v1/secret/data/postgres"
-    headers = {"X-Vault-Token": vault_token}
-    
-    try:
-        response = requests.get(url, headers=headers)
-        response.raise_for_status()
-        data = response.json()
-        password = data['data']['data']['password']
-        print("✅ Пароль успешно получен из Vault")
-        return password
-    except Exception as e:
-        print(f"⚠️ Ошибка получения пароля из Vault: {e}")
-        # fallback для безопасности (если Vault недоступен)
-        fallback_password = os.getenv('DB_PASSWORD')
-        if fallback_password:
-            print("⚠️ Используется пароль из переменной окружения (fallback)")
-            return fallback_password
-        raise Exception("Не удалось получить пароль из Vault и нет fallback")
+from kafka import KafkaProducer
 
 # ========== ФУНКЦИИ ДЛЯ РАБОТЫ С БАЗОЙ ДАННЫХ ==========
 def get_db_connection():
-    """Создаёт подключение к PostgreSQL, получая пароль из Vault"""
-    password = get_db_password_from_vault()  # Пароль БЕРЁМ ИЗ VAULT!
+    """Создаёт подключение к PostgreSQL из переменных окружения"""
     return psycopg2.connect(
         host=os.getenv('DB_HOST', 'localhost'),
         port=os.getenv('DB_PORT', '5432'),
         dbname=os.getenv('DB_NAME', 'spam_db'),
         user=os.getenv('DB_USER', 'spam_user'),
-        password=password
+        password=os.getenv('DB_PASSWORD', 'spam_password')
     )
 
 def init_db():
@@ -65,6 +41,37 @@ def init_db():
     except Exception as e:
         print(f"⚠️ Ошибка инициализации БД: {e}")
 
+# ========== ФУНКЦИИ ДЛЯ РАБОТЫ С KAFKA ==========
+kafka_producer = None
+
+def init_kafka_producer():
+    """Инициализирует Kafka Producer"""
+    global kafka_producer
+    try:
+        kafka_producer = KafkaProducer(
+            bootstrap_servers=os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'kafka:9092'),
+            value_serializer=lambda v: json.dumps(v).encode('utf-8')
+        )
+        print("✅ Kafka Producer инициализирован")
+    except Exception as e:
+        print(f"⚠️ Ошибка инициализации Kafka Producer: {e}")
+
+def send_to_kafka(text, label, confidence):
+    """Отправляет предсказание в Kafka топик"""
+    global kafka_producer
+    if kafka_producer:
+        try:
+            message = {
+                "text": text,
+                "label": label,
+                "confidence": confidence,
+                "timestamp": str(datetime.now())
+            }
+            kafka_producer.send(os.getenv('KAFKA_TOPIC', 'spam_predictions'), value=message)
+            print(f"✅ Сообщение отправлено в Kafka: {label}")
+        except Exception as e:
+            print(f"⚠️ Ошибка отправки в Kafka: {e}")
+
 # ========== ЗАГРУЗКА МОДЕЛИ (LIFESPAN) ==========
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -85,13 +92,19 @@ async def lifespan(app: FastAPI):
             vectorizer = pickle.load(f)
         print("✅ Модель и векторизатор загружены")
     
-    # Инициализируем базу данных (пароль будет получен из Vault)
-    try:
-        init_db()
-    except Exception as e:
-        print(f"⚠️ Ошибка инициализации БД: {e}")
+    # Инициализируем базу данных
+    init_db()
+    
+    # Инициализируем Kafka Producer
+    init_kafka_producer()
     
     yield
+    
+    # Закрываем Kafka Producer при выключении
+    global kafka_producer
+    if kafka_producer:
+        kafka_producer.close()
+        print("🛑 Kafka Producer закрыт")
     
     print("🛑 Выгрузка модели...")
     model = None
@@ -100,8 +113,8 @@ async def lifespan(app: FastAPI):
 # ========== ИНИЦИАЛИЗАЦИЯ FASTAPI ==========
 app = FastAPI(
     title="SMS Spam Detector API",
-    description="API для определения спама в SMS сообщениях. Сохраняет предсказания в PostgreSQL. Пароль берётся из Hashicorp Vault.",
-    version="3.0.0",
+    description="API для определения спама в SMS сообщениях. Сохраняет предсказания в PostgreSQL и отправляет в Kafka.",
+    version="4.0.0",
     lifespan=lifespan
 )
 
@@ -125,7 +138,7 @@ def root():
         "message": "SMS Spam Detector API",
         "status": "running",
         "database": "PostgreSQL",
-        "secrets": "Hashicorp Vault"
+        "kafka": "enabled"
     }
 
 @app.get("/health")
@@ -137,12 +150,14 @@ def predict(request: SMSRequest):
     if model is None or vectorizer is None:
         raise HTTPException(status_code=503, detail="Модель не загружена. Запустите train.py для обучения.")
     
+    # Предсказание
     X = vectorizer.transform([request.text])
     prediction = model.predict(X)[0]
     probabilities = model.predict_proba(X)[0]
     confidence = float(probabilities[prediction])
     label = "spam" if prediction == 1 else "ham"
     
+    # Сохранение предсказания в базу данных (напрямую)
     try:
         conn = get_db_connection()
         cur = conn.cursor()
@@ -157,13 +172,16 @@ def predict(request: SMSRequest):
     except Exception as e:
         print(f"⚠️ Ошибка сохранения в БД: {e}")
     
+    # Отправка в Kafka (для Consumer)
+    send_to_kafka(request.text, label, confidence)
+    
     return SMSResponse(
         is_spam=bool(prediction),
         label=label,
         confidence=confidence
     )
 
-# ========== ЗАПУСК ПРИЛОЖЕНИЯ (ДЛЯ ЛОКАЛЬНОГО ТЕСТИРОВАНИЯ) ==========
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
